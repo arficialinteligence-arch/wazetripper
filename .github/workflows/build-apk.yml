@@ -1,0 +1,67 @@
+name: Build WazeTripper APK
+
+on:
+  workflow_dispatch:  # Manual trigger from GitHub UI
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build toolchain Docker image
+        run: |
+          docker build -t wazetripper-toolchain ./docker
+
+      - name: Run full build inside container
+        env:
+          # Use apk-pure as source (no credentials needed)
+          APK_SOURCE: apk-pure
+          # Include all languages (or specify e.g. "pt en es")
+          LANGS: all
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/work" \
+            -w /work \
+            wazetripper-toolchain \
+            bash -c '
+              set -euo pipefail
+              ./scripts/fetch-apk.sh
+              ./scripts/decompile.sh
+              ./scripts/patch.sh
+              ./scripts/build.sh
+            '
+
+      - name: Verify APK exists
+        run: |
+          ls -la wazetripper.apk
+          file wazetripper.apk
+
+      - name: Upload APK as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wazetripper-apk
+          path: wazetripper.apk
+          retention-days: 30
+
+      - name: Create release (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v1
+        with:
+          files: wazetripper.apk
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
