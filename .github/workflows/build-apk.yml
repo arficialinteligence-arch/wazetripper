@@ -24,7 +24,7 @@ jobs:
 
       - name: Build toolchain Docker image
         run: |
-          docker build -t wazetripper-toolchain ./docker
+          docker build -t waze-tools:latest ./docker
 
       - name: Run full build inside container
         env:
@@ -36,7 +36,7 @@ jobs:
           docker run --rm \
             -v "${{ github.workspace }}:/work" \
             -w /work \
-            wazetripper-toolchain \
+            waze-tools:latest \
             bash -c '
               set -euo pipefail
               ./scripts/fetch-apk.sh
