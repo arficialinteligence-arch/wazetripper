@@ -159,7 +159,7 @@ jobs:
           retention-days: 30
 
       - name: Create release (on tag push)
-        if: startsWith(github.ref, "refs/tags/v")
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v1
         with:
           files: wazetripper.apk
