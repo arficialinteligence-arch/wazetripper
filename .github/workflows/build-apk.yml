@@ -13,7 +13,7 @@ jobs:
   build:
     name: Build APK
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
 
     steps:
       - name: Checkout repository
@@ -22,17 +22,15 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Build toolchain Docker image
-        run: |
-          docker build -t waze-tools:latest ./docker
-
-      - name: Run full build inside container
+      - name: Build toolchain image and run full build
         env:
-          # Use apk-pure as source (no credentials needed)
           APK_SOURCE: apk-pure
-          # Include all languages (or specify e.g. "pt en es")
           LANGS: all
         run: |
+          # Build toolchain image
+          docker build -t waze-tools:latest ./docker
+
+          # Run full build inside container (same Docker daemon, image is available)
           docker run --rm \
             -v "${{ github.workspace }}:/work" \
             -w /work \
