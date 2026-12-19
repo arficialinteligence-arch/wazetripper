@@ -1,7 +1,7 @@
 name: Build WazeTripper APK
 
 on:
-  workflow_dispatch:  # Manual trigger from GitHub UI
+  workflow_dispatch:
   push:
     branches: [main]
     tags: ['v*']
@@ -22,25 +22,128 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Build toolchain image and run full build
+      - name: Build toolchain image
+        run: docker build -t waze-tools:latest ./docker
+
+      - name: Run full build inside toolchain container
         env:
           APK_SOURCE: apk-pure
           LANGS: all
+          WAZE_VERSION: 5.23.0.2
+          WAZE_VERSION_CODE: 1030725
+          WAZE_PACKAGE: com.waze
         run: |
-          # Build toolchain image
-          docker build -t waze-tools:latest ./docker
-
-          # Run full build inside container (same Docker daemon, image is available)
           docker run --rm \
             -v "${{ github.workspace }}:/work" \
             -w /work \
             waze-tools:latest \
             bash -c '
               set -euo pipefail
-              ./scripts/fetch-apk.sh
-              ./scripts/decompile.sh
-              ./scripts/patch.sh
-              ./scripts/build.sh
+              cd /work
+
+              # ---- fetch-apk.sh equivalent ----
+              echo ">> downloading Waze APK"
+              mkdir -p apk/_dl
+              rm -rf apk/_dl/*
+              apkeep -a "com.waze@5.23.0.2" -d apk-pure "apk/_dl"
+              echo ">> normalizing APK splits"
+              python3 scripts/normalize_apks.py
+              echo ">> verifying"
+              aapt2 dump badging "apk/base.apk" | grep -E "^package: name" || true
+              ls -1 apk/base.apk apk/split_*.apk
+
+              # ---- decompile.sh equivalent ----
+              echo ">> decompiling base.apk"
+              mkdir -p build
+              if [ -d "build/base_apktool" ] && [ -z "${FORCE:-}" ]; then
+                echo ">> build/base_apktool already present — skipping decompile"
+              else
+                rm -rf build/base_apktool
+                apktool d --force "apk/base.apk" -o "build/base_apktool"
+              fi
+
+              # ---- patch.sh equivalent ----
+              echo ">> applying patches"
+              python3 patches/apply_patches_wazetripper.py "build/base_apktool"
+
+              # ---- build.sh equivalent (inline) ----
+              echo ">> framecheck"
+              ./scripts/framecheck.sh
+
+              echo ">> compiling WazeTripper package"
+              rm -rf build/gen/cls build/gen/dexout build/gen/pkg.dex
+              mkdir -p build/gen/cls build/gen/dexout
+              javac -source 8 -target 8 -cp /opt/android-sdk/platforms/android-34/android.jar -nowarn \
+                -d build/gen/cls $(find src/com -name "*.java")
+              d8 --min-api 32 --output build/gen/dexout $(find build/gen/cls -name "*.class")
+              mv build/gen/dexout/classes.dex build/gen/pkg.dex
+
+              echo ">> apktool rebuild"
+              apktool b "build/base_apktool" -o "build/gen/apktool_out.apk"
+
+              echo ">> grafting"
+              REBUILT_DEX_ARGS=()
+              while read -r sd; do
+                case "$sd" in
+                  smali)          REBUILT_DEX_ARGS+=(--rebuilt-dex "classes.dex") ;;
+                  smali_classes*) REBUILT_DEX_ARGS+=(--rebuilt-dex "classes${sd#smali_classes}.dex") ;;
+                esac
+              done < <(grep -rlE "Lcom/waze/wazetripper/(TripperOverlay;->attach|NavHooks;->)" "build/base_apktool"/smali*/ \
+                | sed -E "s#.*/(smali(_classes[0-9]+)?)/.*#\1#" | sort -u)
+              if [ "${#REBUILT_DEX_ARGS[@]}" -eq 0 ]; then
+                echo "FATAL: no injected hook markers found" >&2
+                exit 1
+              fi
+              python3 scripts/graft.py \
+                --pristine "apk/base.apk" \
+                --apktool "build/gen/apktool_out.apk" \
+                --pkgdex "build/gen/pkg.dex" \
+                "${REBUILT_DEX_ARGS[@]}" \
+                --out "build/gen/base.apk"
+
+              echo ">> merging splits"
+              # keystore
+              if [ ! -f "build/debug.keystore" ]; then
+                mkdir -p build
+                keytool -genkeypair -v -keystore "build/debug.keystore" \
+                  -storepass android -keypass android -alias androiddebugkey \
+                  -keyalg RSA -keysize 2048 -validity 10000 \
+                  -dname "CN=WazeTripper Debug,O=wazetripper,C=BR"
+              fi
+
+              langs_lc=" $(printf "%s" "all" | tr "A-Z" "a-z") "
+              want_split() {
+                case "$1" in
+                  *dpi|arm64_v8a|armeabi_v7a|x86|x86_64|mips|mips64) return 0 ;;
+                esac
+                [ "all" = "all" ] && return 0
+                case "$langs_lc" in *" $1 "*) return 0 ;; esac
+                return 1
+              }
+
+              rm -rf build/gen/merge_in build/gen/merged.apk
+              rm -f wazetripper.apk wazetripper.apk.idsig
+              mkdir -p build/gen/merge_in
+              cp build/gen/base.apk build/gen/merge_in/base.apk
+              kept=0
+              for s in apk/split_*.apk; do
+                tok="$(basename "$s" .apk)"; tok="${tok#split_config.}"
+                if want_split "$tok"; then cp "$s" build/gen/merge_in/; kept=$((kept + 1)); fi
+              done
+              echo ">> merge input: base + $kept splits"
+              apkeditor m -i build/gen/merge_in -o build/gen/merged.apk
+
+              echo ">> signing"
+              BT=/opt/android-sdk/build-tools/34.0.0
+              "$BT/zipalign" -p -f 4 build/gen/merged.apk wazetripper.apk
+              "$BT/apksigner" sign --ks build/debug.keystore --ks-pass pass:android --key-pass pass:android wazetripper.apk
+              rm -f wazetripper.apk.idsig
+              "$BT/apksigner" verify wazetripper.apk && echo "bundled-apk signature OK"
+
+              echo ">> verify merge"
+              python3 scripts/verify_merge.py apk/base.apk build/gen/base.apk wazetripper.apk
+
+              echo ">> BUILD COMPLETE: ./wazetripper.apk"
             '
 
       - name: Verify APK exists
@@ -56,7 +159,7 @@ jobs:
           retention-days: 30
 
       - name: Create release (on tag push)
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, "refs/tags/v")
         uses: softprops/action-gh-release@v1
         with:
           files: wazetripper.apk
