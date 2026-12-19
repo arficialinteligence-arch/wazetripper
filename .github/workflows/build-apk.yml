@@ -68,7 +68,11 @@ jobs:
 
               # ---- build.sh equivalent (inline) ----
               echo ">> framecheck"
-              ./scripts/framecheck.sh
+              rm -rf build/framecheck && mkdir -p build/framecheck
+              javac -nowarn -d build/framecheck \
+                src/com/waze/wazetripper/TripperProtocol.java \
+                src/test/com/waze/wazetripper/PacketsCheck.java
+              java -cp build/framecheck com.waze.wazetripper.PacketsCheck
 
               echo ">> compiling WazeTripper package"
               rm -rf build/gen/cls build/gen/dexout build/gen/pkg.dex
